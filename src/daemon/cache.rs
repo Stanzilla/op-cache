@@ -1,5 +1,7 @@
 use moka::future::Cache as MokaCache;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::protocol::CacheStats;
@@ -24,20 +26,31 @@ impl Cache {
         }
     }
 
-    pub async fn get(&self, key: &str) -> Option<String> {
-        let result = self.inner.get(key).await;
+    /// Resolve a value with single-flight: concurrent calls for the same key
+    /// share the same `init` invocation. The miss counter only ticks once per
+    /// dedup group; waiters get counted as hits.
+    pub async fn resolve<F>(&self, key: String, init: F) -> Result<String, String>
+    where
+        F: Future<Output = Result<String, String>>,
+    {
+        let init_ran = Arc::new(AtomicBool::new(false));
+        let flag = init_ran.clone();
 
-        if result.is_some() {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-        } else {
+        let result = self
+            .inner
+            .try_get_with(key, async move {
+                flag.store(true, Ordering::Relaxed);
+                init.await
+            })
+            .await;
+
+        if init_ran.load(Ordering::Relaxed) {
             self.misses.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.hits.fetch_add(1, Ordering::Relaxed);
         }
 
-        result
-    }
-
-    pub async fn insert(&self, key: &str, value: String) {
-        self.inner.insert(key.to_string(), value).await;
+        result.map_err(|e: Arc<String>| (*e).clone())
     }
 
     pub fn clear(&self) {

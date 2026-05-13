@@ -1,6 +1,8 @@
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::{debug, error, info};
 
@@ -11,7 +13,7 @@ use crate::protocol::{read_message, write_message, Request, Response};
 use super::cache::Cache;
 
 pub struct Server {
-    config: Config,
+    config: Arc<Config>,
     cache: Arc<Cache>,
 }
 
@@ -19,7 +21,10 @@ impl Server {
     pub fn new(config: Config) -> Self {
         let cache = Arc::new(Cache::new(config.max_entries, config.ttl_seconds));
 
-        Self { config, cache }
+        Self {
+            config: Arc::new(config),
+            cache,
+        }
     }
 
     pub async fn run(&self) -> Result<(), Error> {
@@ -55,6 +60,7 @@ impl Server {
                     match result {
                         Ok((stream, _addr)) => {
                             let cache = Arc::clone(&self.cache);
+                            let config = Arc::clone(&self.config);
                             let mut conn_shutdown_rx = shutdown_rx.clone();
                             let conn_shutdown_tx = Arc::clone(&shutdown_tx);
 
@@ -62,6 +68,7 @@ impl Server {
                                 if let Err(e) = handle_connection(
                                     stream,
                                     cache,
+                                    config,
                                     &mut conn_shutdown_rx,
                                     conn_shutdown_tx,
                                 ).await {
@@ -99,6 +106,7 @@ impl Server {
 async fn handle_connection(
     mut stream: UnixStream,
     cache: Arc<Cache>,
+    config: Arc<Config>,
     shutdown_rx: &mut watch::Receiver<bool>,
     shutdown_tx: Arc<watch::Sender<bool>>,
 ) -> Result<(), Error> {
@@ -117,8 +125,8 @@ async fn handle_connection(
 
                 debug!("received request: {:?}", request);
 
-                let response = handle_request(&request, &cache).await;
-                let is_shutdown = matches!(request, Request::Shutdown);
+                let response = handle_request(request, &cache, &config).await;
+                let is_shutdown = matches!(response, Response::ShuttingDown);
 
                 write_message(&mut stream, &response).await?;
 
@@ -137,18 +145,31 @@ async fn handle_connection(
     }
 }
 
-async fn handle_request(request: &Request, cache: &Cache) -> Response {
+async fn handle_request(request: Request, cache: &Cache, config: &Config) -> Response {
     match request {
-        Request::Get { key } => {
-            if let Some(value) = cache.get(key).await {
-                Response::Hit { value }
-            } else {
-                Response::Miss
+        Request::Resolve { reference, account } => {
+            if !reference.starts_with("op://") {
+                return Response::ResolveError {
+                    message: format!("reference must start with 'op://': {}", reference),
+                };
             }
-        }
-        Request::Set { key, value } => {
-            cache.insert(key, value.clone()).await;
-            Response::Stored
+
+            let key = cache_key(&reference, account.as_deref());
+            let op_path = config.op_path.clone();
+            let timeout = Duration::from_secs(config.op_timeout_seconds);
+            let ref_for_init = reference.clone();
+            let acct_for_init = account.clone();
+
+            let result = cache
+                .resolve(key, async move {
+                    execute_op_read(&op_path, &ref_for_init, acct_for_init.as_deref(), timeout).await
+                })
+                .await;
+
+            match result {
+                Ok(value) => Response::Resolved { value },
+                Err(message) => Response::ResolveError { message },
+            }
         }
         Request::Ping => Response::Pong,
         Request::ClearCache => {
@@ -157,5 +178,70 @@ async fn handle_request(request: &Request, cache: &Cache) -> Response {
         }
         Request::GetStats => Response::Stats(cache.stats()),
         Request::Shutdown => Response::ShuttingDown,
+    }
+}
+
+fn cache_key(reference: &str, account: Option<&str>) -> String {
+    match account {
+        Some(acct) => format!("{}\0{}", acct, reference),
+        None => reference.to_string(),
+    }
+}
+
+async fn execute_op_read(
+    op_path: &str,
+    reference: &str,
+    account: Option<&str>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut cmd = Command::new(op_path);
+    cmd.arg("read").arg(reference);
+    if let Some(acct) = account {
+        cmd.arg("--account").arg(acct);
+    }
+
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| format!("op read timed out after {:?} for {}", timeout, reference))?
+        .map_err(|e| format!("failed to execute op: {}", e))?;
+
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_key_without_account() {
+        assert_eq!(cache_key("op://vault/item/field", None), "op://vault/item/field");
+    }
+
+    #[test]
+    fn cache_key_with_account() {
+        assert_eq!(
+            cache_key("op://vault/item/field", Some("my.1password.com")),
+            "my.1password.com\0op://vault/item/field"
+        );
+    }
+
+    #[test]
+    fn cache_key_different_accounts_differ() {
+        assert_ne!(
+            cache_key("op://vault/item/field", Some("a.1password.com")),
+            cache_key("op://vault/item/field", Some("b.1password.com"))
+        );
+    }
+
+    #[test]
+    fn cache_key_account_vs_none_differ() {
+        assert_ne!(
+            cache_key("op://vault/item/field", Some("my.1password.com")),
+            cache_key("op://vault/item/field", None)
+        );
     }
 }

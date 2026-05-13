@@ -3,8 +3,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Request {
-    Get { key: String },
-    Set { key: String, value: String },
+    Resolve {
+        reference: String,
+        account: Option<String>,
+    },
     Ping,
     ClearCache,
     GetStats,
@@ -13,9 +15,8 @@ pub enum Request {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Response {
-    Hit { value: String },
-    Miss,
-    Stored,
+    Resolved { value: String },
+    ResolveError { message: String },
     Pong,
     CacheCleared,
     Stats(CacheStats),
