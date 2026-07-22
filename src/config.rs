@@ -54,7 +54,10 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Result<Self> {
-        let config_path = Self::config_path()?;
+        let config_path = match std::env::var_os("OP_CACHE_CONFIG") {
+            Some(path) => PathBuf::from(path),
+            None => Self::config_path()?,
+        };
 
         if config_path.exists() {
             let contents = std::fs::read_to_string(&config_path)?;
@@ -79,5 +82,9 @@ impl Config {
 
     pub fn log_path(&self) -> PathBuf {
         self.socket_path.with_extension("log")
+    }
+
+    pub fn spawn_lock_path(&self) -> PathBuf {
+        self.socket_path.with_extension("lock")
     }
 }

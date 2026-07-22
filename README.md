@@ -94,9 +94,9 @@ Cache Statistics:
 └─────────────┘
 ```
 
-1. Client checks daemon cache for the secret
+1. Client asks the daemon to resolve the secret
 2. On cache hit: return immediately (~1-2ms)
-3. On cache miss: client runs `op read`, stores result in cache, returns value
+3. On cache miss: one client runs `op read`; concurrent callers wait for that result
 4. Daemon is auto-started on first use
 
 The client (not the daemon) executes `op read`. This ensures proper access to your desktop session and 1Password app integration.
@@ -104,6 +104,8 @@ The client (not the daemon) executes `op read`. This ensures proper access to yo
 ## Configuration
 
 Config file: `~/.config/op-cache/config.yaml`
+
+Set `OP_CACHE_CONFIG` to use a different config file.
 
 ```yaml
 socket_path: /tmp/op-cache.sock

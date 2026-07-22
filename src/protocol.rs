@@ -7,6 +7,12 @@ pub enum Request {
         reference: String,
         account: Option<String>,
     },
+    CompleteResolution {
+        reference: String,
+        account: Option<String>,
+        lease_id: u64,
+        resolution: Resolution,
+    },
     Ping,
     ClearCache,
     GetStats,
@@ -14,9 +20,18 @@ pub enum Request {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Resolution {
+    Success { value: String },
+    Error { message: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Response {
     Resolved { value: String },
+    ResolveRequired { lease_id: u64 },
     ResolveError { message: String },
+    ResolutionCompleted,
+    ProtocolError { message: String },
     Pong,
     CacheCleared,
     Stats(CacheStats),

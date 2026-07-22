@@ -3,6 +3,7 @@ pub mod server;
 
 use std::fs::File;
 use std::io::Write;
+use std::os::unix::net::UnixStream;
 
 use fork::{daemon, Fork};
 use tracing::info;
@@ -81,7 +82,7 @@ fn run_daemon_inner(config: Config) -> Result<(), Error> {
     })
 }
 
-/// Check if daemon is running by checking PID file and process
+/// Check that the recorded daemon process is alive and accepting connections.
 pub fn is_running(config: &Config) -> bool {
     let pid_path = config.pid_path();
 
@@ -91,9 +92,8 @@ pub fn is_running(config: &Config) -> bool {
 
     if let Ok(contents) = std::fs::read_to_string(&pid_path) {
         if let Ok(pid) = contents.trim().parse::<i32>() {
-            unsafe {
-                return libc::kill(pid, 0) == 0;
-            }
+            let process_alive = unsafe { libc::kill(pid, 0) == 0 };
+            return process_alive && UnixStream::connect(&config.socket_path).is_ok();
         }
     }
 
