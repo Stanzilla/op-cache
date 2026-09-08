@@ -1,9 +1,12 @@
 use clap::{Parser, Subcommand};
+use std::ffi::OsString;
 
 #[derive(Parser)]
-#[command(name = "op-cache")]
-#[command(about = "A fast caching proxy for 1Password CLI op read commands")]
-#[command(version)]
+#[command(
+    name = "op-cache",
+    about = "A caching proxy for 1Password CLI secret reads",
+    version
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -11,45 +14,49 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Read a secret (cached)
+    /// Read a secret to stdout (stdout is secret data)
     Read {
-        /// Secret reference (e.g., op://vault/item/field)
         reference: String,
-
-        /// 1Password account to use (e.g., my.1password.com)
         #[arg(long)]
         account: Option<String>,
     },
-
-    /// Check if the daemon is running
+    /// Read the daemon's actual health without starting it
     Status,
-
-    /// Show cache statistics
-    Stats,
-
-    /// Clear the cache
+    /// Inspect configuration and health without reading secrets or starting a daemon
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show cache and backend counters without starting a daemon
+    Stats {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invalidate all values and pending resolutions
     Clear,
-
-    /// Stop the daemon
+    /// Refresh one reference without printing its value
+    Refresh {
+        reference: String,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Stop the daemon, even if its PID file is stale
     Stop,
-
-    /// Run a command with op:// env vars resolved through the cache
+    /// Execute a child with resolved secret references
     #[command(trailing_var_arg = true)]
     Run {
-        /// 1Password account to use (e.g., my.1password.com)
         #[arg(long)]
         account: Option<String>,
-
-        /// Command and arguments to execute
+        /// Inject NAME=op://vault/item/field; repeat to select only the needed secrets
+        #[arg(long = "secret", value_name = "NAME=REFERENCE")]
+        secrets: Vec<String>,
         #[arg(required = true, num_args = 1..)]
-        command: Vec<String>,
+        command: Vec<OsString>,
     },
-
-    /// Run the daemon in background
     #[command(hide = true)]
     Daemon,
-
-    /// Run the daemon in foreground (for debugging)
     #[command(hide = true)]
     DaemonForeground,
+    #[command(hide = true)]
+    DaemonWorker,
 }

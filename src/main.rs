@@ -1,149 +1,101 @@
+mod backend;
 mod cli;
 mod client;
 mod config;
 mod daemon;
+mod diagnostics;
 mod error;
+mod identity;
 mod protocol;
 mod run;
+mod runtime;
 mod spawn;
 
 use anyhow::Result;
 use clap::Parser;
-
 use cli::{Cli, Command};
 use client::Client;
 use config::Config;
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let command = Cli::parse().command;
     let config = Config::load()?;
-
-    match cli.command {
-        Command::Read { reference, account } => cmd_read(config, &reference, account.as_deref()),
-        Command::Run { account, command } => cmd_run(config, command, account.as_deref()),
-        Command::Status => cmd_status(&config),
-        Command::Stats => cmd_stats(config),
-        Command::Clear => cmd_clear(config),
-        Command::Stop => cmd_stop(config),
-        Command::Daemon => cmd_daemon(config),
-        Command::DaemonForeground => cmd_daemon_foreground(config),
-    }
-}
-
-fn cmd_read(config: Config, reference: &str, account: Option<&str>) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-
-    rt.block_on(async {
-        let client = Client::new(config);
-        let value = client.read(reference, account).await?;
-        print!("{}", value);
-        Ok(())
-    })
-}
-
-fn cmd_run(config: Config, command: Vec<String>, account: Option<&str>) -> Result<()> {
-    let mut env: Vec<(String, String)> = std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect();
-    let refs = run::collect_op_refs(&env);
-
-    if refs.is_empty() {
-        // No op:// references — just exec directly
-        return run::exec_command(&command[0], &command[1..], &env);
-    }
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-
-    let resolved = rt.block_on(async {
-        let client = Client::new(config);
-        run::resolve_refs(&client, &refs, account).await
-    })?;
-
-    env = run::build_env(&env, &resolved);
-    run::exec_command(&command[0], &command[1..], &env)
-}
-
-fn cmd_status(config: &Config) -> Result<()> {
-    if daemon::is_running(config) {
-        if let Some(pid) = daemon::get_pid(config) {
-            println!("daemon running (pid {})", pid);
-        } else {
-            println!("daemon running");
+    match command {
+        Command::DaemonWorker => return daemon::run_worker(config),
+        Command::DaemonForeground => return daemon::run_foreground(config),
+        Command::Run {
+            account,
+            secrets,
+            command,
+        } => {
+            let environment = run::Environment::prepare(std::env::vars_os().collect(), &secrets)?;
+            let environment = if environment.has_references() {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(environment.resolve(&Client::new(config), account.as_deref()))?
+            } else {
+                environment
+            };
+            return environment.exec(&command[0], &command[1..]);
         }
-    } else {
-        println!("daemon not running");
+        _ => {}
     }
-    Ok(())
-}
-
-fn cmd_stats(config: Config) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-
-    rt.block_on(async {
+    runtime.block_on(async {
         let client = Client::new(config);
-        let stats = client.stats().await?;
-
-        println!("Cache Statistics:");
-        println!("  Entries: {}", stats.entries);
-        println!("  Hits:    {}", stats.hits);
-        println!("  Misses:  {}", stats.misses);
-        println!("  Hit Rate: {:.1}%", stats.hit_rate * 100.0);
-
-        Ok(())
-    })
-}
-
-fn cmd_clear(config: Config) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-
-    rt.block_on(async {
-        let client = Client::new(config);
-        client.clear().await?;
-        println!("cache cleared");
-        Ok(())
-    })
-}
-
-fn cmd_stop(config: Config) -> Result<()> {
-    if !daemon::is_running(&config) {
-        println!("daemon not running");
-        return Ok(());
-    }
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-
-    rt.block_on(async {
-        let client = Client::new(config);
-        match client.stop().await {
-            Ok(()) => println!("daemon stopped"),
-            Err(e) => {
-                if e.to_string().contains("Connection reset") {
-                    println!("daemon stopped");
+        match command {
+            Command::Read { reference, account } => {
+                print!("{}", client.read(&reference, account.as_deref()).await?)
+            }
+            Command::Refresh { reference, account } => {
+                client.refresh(&reference, account.as_deref()).await?;
+                println!("reference refreshed");
+            }
+            Command::Status => match client.health().await {
+                Ok(info) => println!(
+                    "daemon running (pid {}, version {}, protocol {})",
+                    info.pid, info.version, info.protocol
+                ),
+                Err(error::Error::NotRunning) => println!("daemon not running"),
+                Err(error) => return Err(error.into()),
+            },
+            Command::Doctor { json } => diagnostics::doctor(&client, json).await?,
+            Command::Stats { json } => {
+                let stats = client.stats().await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&stats)?);
                 } else {
-                    return Err(e.into());
+                    println!("Cache Statistics:");
+                    println!("  Entries: {}", stats.entries);
+                    println!("  Hits:    {}", stats.hits);
+                    println!("  Misses:  {}", stats.misses);
+                    println!("  Hit Rate: {:.1}%", stats.hit_rate * 100.0);
+                    println!(
+                        "  Coalesced: {}; backend calls: {}; cooldown hits: {}",
+                        stats.coalesced, stats.backend_calls, stats.cooldown_hits
+                    );
+                    println!(
+                        "  Failures: {}; timeouts: {}; cancellations: {}",
+                        stats.failures, stats.timeouts, stats.cancellations
+                    );
                 }
+            }
+            Command::Clear => {
+                client.clear().await?;
+                println!("cache cleared");
+            }
+            Command::Stop => {
+                client.stop().await?;
+                println!("daemon stopped (or already stopped)");
+            }
+            Command::Daemon => spawn::ensure_daemon_running(&client.config).await?,
+            Command::Run { .. } | Command::DaemonForeground | Command::DaemonWorker => {
+                unreachable!()
             }
         }
         Ok(())
     })
-}
-
-fn cmd_daemon(config: Config) -> Result<()> {
-    daemon::daemonize(config)?;
-    Ok(())
-}
-
-fn cmd_daemon_foreground(config: Config) -> Result<()> {
-    daemon::run_foreground(config)?;
-    Ok(())
 }

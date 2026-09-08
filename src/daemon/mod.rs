@@ -1,112 +1,68 @@
 pub mod cache;
 pub mod server;
 
-use std::fs::File;
-use std::io::Write;
-use std::os::unix::net::UnixStream;
-
-use fork::{daemon, Fork};
-use tracing::info;
+use anyhow::{Context, Result};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::Config;
-use crate::error::Error;
+use crate::{
+    config::Config,
+    runtime::{prepare_directory, private_file, write_pid, FileLock},
+};
+use server::Server;
 
-use self::server::Server;
-
-/// Daemonize and run the server.
-/// Uses traditional double-fork daemonization which is safe because
-/// the daemon is just a cache server - it doesn't need D-Bus or any
-/// session resources.
-pub fn daemonize(config: Config) -> Result<(), Error> {
-    match daemon(false, false) {
-        Ok(Fork::Parent(_)) => {
-            // Parent exits immediately
-            Ok(())
+pub fn run_worker(config: Config) -> Result<()> {
+    // This entry point runs before any threads or runtime are created. Keep only
+    // configuration location variables even when invoked directly.
+    for (name, _) in std::env::vars_os() {
+        if name != "HOME" && name != "XDG_CONFIG_HOME" && name != "OP_CACHE_CONFIG" {
+            std::env::remove_var(name);
         }
-        Ok(Fork::Child) => {
-            // Child continues as daemon
-            run_daemon(config)
-        }
-        Err(e) => Err(Error::SpawnFailed(format!("fork failed: {}", e))),
+    }
+    // The launcher already owns a new session/process group. The daemon keeps
+    // that group so the client can kill all startup work after the launcher exits.
+    // Fork before Tokio starts; the short-lived launcher is reaped by the client.
+    match unsafe { libc::fork() } {
+        -1 => Err(std::io::Error::last_os_error().into()),
+        0 => run(config, false),
+        _ => Ok(()),
     }
 }
 
-/// Run the daemon in the foreground (for testing/debugging)
-pub fn run_foreground(config: Config) -> Result<(), Error> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::from_default_env().add_directive("op_cache=debug".parse().unwrap()),
-        )
-        .init();
-
-    run_daemon_inner(config)
+pub fn run_foreground(config: Config) -> Result<()> {
+    run(config, true)
 }
 
-fn run_daemon(config: Config) -> Result<(), Error> {
-    // Setup logging to file
-    let log_path = config.log_path();
-    let file = File::create(&log_path)
-        .map_err(|e| Error::Internal(format!("failed to create log file: {}", e)))?;
-
-    tracing_subscriber::fmt()
-        .with_writer(std::sync::Mutex::new(file))
-        .with_env_filter(
-            EnvFilter::from_default_env().add_directive("op_cache=info".parse().unwrap()),
-        )
-        .init();
-
-    run_daemon_inner(config)
-}
-
-fn run_daemon_inner(config: Config) -> Result<(), Error> {
-    // Write PID file
-    let pid_path = config.pid_path();
-    let mut pid_file = File::create(&pid_path)
-        .map_err(|e| Error::Internal(format!("failed to create pid file: {}", e)))?;
-    writeln!(pid_file, "{}", std::process::id())
-        .map_err(|e| Error::Internal(format!("failed to write pid: {}", e)))?;
-
-    info!("daemon starting with pid {}", std::process::id());
-
-    // Create tokio runtime
-    let rt = tokio::runtime::Builder::new_current_thread()
+fn run(config: Config, foreground: bool) -> Result<()> {
+    prepare_directory(&config)?;
+    let _owner = FileLock::try_acquire(&config.socket_path.with_extension("daemon.lock"))?
+        .context("daemon already listening (runtime lock is held)")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()
-        .map_err(|e| Error::Internal(format!("failed to create runtime: {}", e)))?;
-
-    // Run server
-    rt.block_on(async {
-        let server = Server::new(config);
+        .build()?;
+    runtime.block_on(async {
+        let server = Server::bind(config.clone()).await?;
+        // Metadata is published only after exclusive socket ownership is established.
+        if foreground {
+            tracing_subscriber::fmt()
+                .with_env_filter(EnvFilter::new("op_cache=info"))
+                .init();
+        } else {
+            let file = private_file(&config.log_path())?;
+            // Append using the open descriptor without following a path again.
+            use std::io::{Seek, SeekFrom};
+            let mut file = file;
+            file.seek(SeekFrom::End(0))?;
+            tracing_subscriber::fmt()
+                .with_writer(std::sync::Mutex::new(file))
+                .with_env_filter(EnvFilter::new("op_cache=info"))
+                .init();
+        }
+        write_pid(&config)?;
+        tracing::info!(
+            pid = std::process::id(),
+            protocol = crate::protocol::VERSION,
+            "daemon started"
+        );
         server.run().await
     })
-}
-
-/// Check that the recorded daemon process is alive and accepting connections.
-pub fn is_running(config: &Config) -> bool {
-    let pid_path = config.pid_path();
-
-    if !pid_path.exists() {
-        return false;
-    }
-
-    if let Ok(contents) = std::fs::read_to_string(&pid_path) {
-        if let Ok(pid) = contents.trim().parse::<i32>() {
-            let process_alive = unsafe { libc::kill(pid, 0) == 0 };
-            return process_alive && UnixStream::connect(&config.socket_path).is_ok();
-        }
-    }
-
-    false
-}
-
-/// Get the PID of the running daemon
-pub fn get_pid(config: &Config) -> Option<i32> {
-    let pid_path = config.pid_path();
-
-    if let Ok(contents) = std::fs::read_to_string(&pid_path) {
-        contents.trim().parse::<i32>().ok()
-    } else {
-        None
-    }
 }

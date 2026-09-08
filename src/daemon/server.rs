@@ -1,270 +1,265 @@
-use std::os::unix::fs::PermissionsExt;
+use anyhow::{bail, Context, Result};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
-use tracing::{debug, error, info};
+use tokio::time::timeout;
 
+use super::cache::{wait_for_result, Cache, ResolveAction};
 use crate::config::Config;
-use crate::error::Error;
-use crate::protocol::{read_message, write_message, Request, Resolution, Response};
-
-use super::cache::{Cache, ResolveAction};
-
-const RESOLUTION_GRACE_PERIOD: Duration = Duration::from_secs(5);
+use crate::identity::validate_reference;
+use crate::protocol::{
+    self, read_message, write_message, CacheKey, DaemonInfo, FailureKind, Request, Resolution,
+    Response,
+};
 
 pub struct Server {
-    config: Arc<Config>,
+    config: Config,
     cache: Arc<Cache>,
+    listener: UnixListener,
 }
 
 impl Server {
-    pub fn new(config: Config) -> Self {
-        let cache = Arc::new(Cache::new(config.max_entries, config.ttl_seconds));
-
-        Self {
-            config: Arc::new(config),
-            cache,
-        }
+    pub async fn bind(config: Config) -> Result<Self> {
+        crate::runtime::remove_stale_socket(&config.socket_path).await?;
+        // The enclosing directory is 0700 before bind; the socket is never public.
+        let listener = UnixListener::bind(&config.socket_path)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Self {
+            cache: Arc::new(Cache::new(&config)),
+            config,
+            listener,
+        })
     }
 
-    pub async fn run(&self) -> Result<(), Error> {
-        if self.config.socket_path.exists() {
-            if std::os::unix::net::UnixStream::connect(&self.config.socket_path).is_ok() {
-                return Err(Error::Internal(format!(
-                    "daemon already listening on {:?}",
-                    self.config.socket_path
-                )));
-            }
-            std::fs::remove_file(&self.config.socket_path)
-                .map_err(|e| Error::Internal(format!("failed to remove stale socket: {}", e)))?;
-        }
-
-        // Set restrictive umask before binding to avoid permission race window
-        let old_umask = unsafe { libc::umask(0o177) };
-        let bind_result = UnixListener::bind(&self.config.socket_path);
-        unsafe { libc::umask(old_umask) }; // Restore umask
-
-        let listener =
-            bind_result.map_err(|e| Error::Internal(format!("failed to bind socket: {}", e)))?;
-
-        // Verify permissions (belt and suspenders)
-        if let Err(e) = std::fs::set_permissions(
-            &self.config.socket_path,
-            std::fs::Permissions::from_mode(0o600),
-        ) {
-            let _ = std::fs::remove_file(&self.config.socket_path);
-            return Err(Error::Internal(format!(
-                "failed to set socket permissions: {}",
-                e
-            )));
-        }
-
-        info!("daemon listening on {:?}", self.config.socket_path);
-
-        // Setup shutdown signal
+    pub async fn run(self) -> Result<()> {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let shutdown_tx = Arc::new(shutdown_tx);
-
         loop {
             tokio::select! {
-                result = listener.accept() => {
-                    match result {
-                        Ok((stream, _addr)) => {
-                            let cache = Arc::clone(&self.cache);
-                            let config = Arc::clone(&self.config);
-                            let mut conn_shutdown_rx = shutdown_rx.clone();
-                            let conn_shutdown_tx = Arc::clone(&shutdown_tx);
-
-                            tokio::spawn(async move {
-                                if let Err(e) = handle_connection(
-                                    stream,
-                                    cache,
-                                    config,
-                                    &mut conn_shutdown_rx,
-                                    conn_shutdown_tx,
-                                ).await {
-                                    debug!("connection error: {}", e);
-                                }
-                            });
+                result = self.listener.accept() => {
+                    let (stream, _) = result?;
+                    if !stream.peer_cred().is_ok_and(|credentials| credentials.uid() == unsafe { libc::geteuid() }) { continue; }
+                    let cache = self.cache.clone();
+                    let config = self.config.clone();
+                    let shutdown = shutdown_tx.clone();
+                    tokio::spawn(async move {
+                        // Do not log requests, resolutions, or backend stderr.
+                        if let Err(error) = connection(stream, cache, config, shutdown).await {
+                            tracing::debug!(error = %error, "cache connection closed");
                         }
-                        Err(e) => {
-                            error!("accept error: {}", e);
-                        }
-                    }
+                    });
                 }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        info!("shutdown signal received");
-                        break;
-                    }
-                }
-                _ = tokio::signal::ctrl_c() => {
-                    info!("ctrl-c received, shutting down");
-                    let _ = shutdown_tx.send(true);
-                    break;
-                }
+                _ = shutdown_rx.changed() => break,
+                _ = tokio::signal::ctrl_c() => break,
+                _ = term.recv() => break,
             }
         }
-
-        // Cleanup socket
-        let _ = std::fs::remove_file(&self.config.socket_path);
-        let _ = std::fs::remove_file(self.config.pid_path());
-
+        self.cache.invalidate(None).await;
         Ok(())
     }
 }
 
-async fn handle_connection(
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.config.socket_path);
+        let _ = std::fs::remove_file(self.config.pid_path());
+    }
+}
+
+async fn connection(
     mut stream: UnixStream,
     cache: Arc<Cache>,
-    config: Arc<Config>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    shutdown_tx: Arc<watch::Sender<bool>>,
-) -> Result<(), Error> {
-    loop {
-        tokio::select! {
-            result = read_message::<_, Request>(&mut stream) => {
-                let request = match result {
-                    Ok(req) => req,
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        return Err(Error::Protocol(e.to_string()));
-                    }
-                };
-
-                debug!("received {} request", request_name(&request));
-
-                let response = handle_request(request, &cache, &config).await;
-                let is_shutdown = matches!(response, Response::ShuttingDown);
-
-                write_message(&mut stream, &response).await?;
-
-                if is_shutdown {
-                    info!("shutdown request received, signaling main loop");
-                    let _ = shutdown_tx.send(true);
-                    return Ok(());
-                }
-            }
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    return Ok(());
-                }
-            }
+    config: Config,
+    shutdown: watch::Sender<bool>,
+) -> Result<()> {
+    let request: Request = timeout(config.rpc_timeout(), read_message(&mut stream)).await??;
+    if !matches!(
+        request,
+        Request::Hello {
+            protocol: protocol::VERSION
         }
+    ) {
+        timeout(
+            config.rpc_timeout(),
+            write_message(
+                &mut stream,
+                &Response::ProtocolError {
+                    message: format!(
+                        "protocol mismatch: daemon requires version {}",
+                        protocol::VERSION
+                    ),
+                },
+            ),
+        )
+        .await??;
+        return Ok(());
     }
-}
-
-fn request_name(request: &Request) -> &'static str {
-    match request {
-        Request::Resolve { .. } => "resolve",
-        Request::CompleteResolution { .. } => "complete-resolution",
-        Request::Ping => "ping",
-        Request::ClearCache => "clear-cache",
-        Request::GetStats => "get-stats",
-        Request::Shutdown => "shutdown",
-    }
-}
-
-async fn handle_request(request: Request, cache: &Cache, config: &Config) -> Response {
-    match request {
-        Request::Resolve { reference, account } => {
-            if !reference.starts_with("op://") {
-                return Response::ResolveError {
-                    message: format!("reference must start with 'op://': {}", reference),
-                };
-            }
-
-            let key = cache_key(&reference, account.as_deref());
-            let timeout = Duration::from_secs(config.op_timeout_seconds)
-                .saturating_add(RESOLUTION_GRACE_PERIOD);
-
-            match cache.begin_resolve(&key, timeout).await {
-                ResolveAction::Resolved(value) => Response::Resolved { value },
-                ResolveAction::ResolveRequired { lease_id } => {
-                    Response::ResolveRequired { lease_id }
-                }
-                ResolveAction::Wait {
-                    lease_id,
-                    result_rx,
-                } => {
-                    match cache
-                        .wait_for_resolution(&key, lease_id, result_rx, timeout)
-                        .await
-                    {
-                        Resolution::Success { value } => Response::Resolved { value },
-                        Resolution::Error { message } => Response::ResolveError { message },
-                    }
-                }
-            }
+    let info = DaemonInfo {
+        protocol: protocol::VERSION,
+        version: env!("CARGO_PKG_VERSION").into(),
+        build: env!("OP_CACHE_BUILD").into(),
+        pid: std::process::id(),
+        op_timeout_seconds: config.op_timeout_seconds,
+        queue_timeout_seconds: config.queue_timeout_seconds,
+        failure_retry_seconds: config.failure_retry_seconds,
+        max_concurrent_reads: config.max_concurrent_reads,
+        ttl_seconds: config.ttl_seconds,
+        max_entries: config.max_entries,
+    };
+    timeout(
+        config.rpc_timeout(),
+        write_message(&mut stream, &Response::Hello(info)),
+    )
+    .await??;
+    // One operation per connection. Hello alone is a read-only health check.
+    let request: Request = timeout(config.rpc_timeout(), read_message(&mut stream)).await??;
+    let response = match request {
+        Request::Resolve { key } => {
+            validate_key(&key)?;
+            return resolve(&mut stream, &cache, &config, key).await;
         }
-        Request::CompleteResolution {
-            reference,
-            account,
-            lease_id,
-            resolution,
-        } => {
-            let key = cache_key(&reference, account.as_deref());
-            if cache.complete_resolution(&key, lease_id, resolution).await {
-                Response::ResolutionCompleted
-            } else {
-                Response::ProtocolError {
-                    message: "resolution lease is no longer active".to_string(),
-                }
-            }
-        }
-        Request::Ping => Response::Pong,
-        Request::ClearCache => {
-            cache.clear();
+        Request::Invalidate { key } => {
+            validate_key(&key)?;
+            cache.invalidate(Some(&key)).await;
             Response::CacheCleared
         }
-        Request::GetStats => Response::Stats(cache.stats()),
+        Request::ClearCache => {
+            cache.invalidate(None).await;
+            Response::CacheCleared
+        }
+        Request::GetStats => Response::Stats(cache.stats().await),
         Request::Shutdown => Response::ShuttingDown,
+        _ => Response::ProtocolError {
+            message: "unexpected request".into(),
+        },
+    };
+    timeout(config.rpc_timeout(), write_message(&mut stream, &response)).await??;
+    if matches!(response, Response::ShuttingDown) {
+        let _ = shutdown.send(true);
     }
+    Ok(())
 }
 
-fn cache_key(reference: &str, account: Option<&str>) -> String {
-    match account {
-        Some(acct) => format!("{}\0{}", acct, reference),
-        None => reference.to_string(),
+fn validate_key(key: &CacheKey) -> Result<()> {
+    validate_reference(&key.reference)?;
+    if key.namespace.len() != 64 || !key.namespace.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("invalid authentication namespace");
     }
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cache_key_without_account() {
-        assert_eq!(
-            cache_key("op://vault/item/field", None),
-            "op://vault/item/field"
-        );
-    }
-
-    #[test]
-    fn cache_key_with_account() {
-        assert_eq!(
-            cache_key("op://vault/item/field", Some("my.1password.com")),
-            "my.1password.com\0op://vault/item/field"
-        );
-    }
-
-    #[test]
-    fn cache_key_different_accounts_differ() {
-        assert_ne!(
-            cache_key("op://vault/item/field", Some("a.1password.com")),
-            cache_key("op://vault/item/field", Some("b.1password.com"))
-        );
-    }
-
-    #[test]
-    fn cache_key_account_vs_none_differ() {
-        assert_ne!(
-            cache_key("op://vault/item/field", Some("my.1password.com")),
-            cache_key("op://vault/item/field", None)
-        );
-    }
+async fn resolve(
+    stream: &mut UnixStream,
+    cache: &Cache,
+    config: &Config,
+    key: CacheKey,
+) -> Result<()> {
+    let response = match cache.begin(&key).await {
+        ResolveAction::Ready(result) => Response::Resolution(result),
+        ResolveAction::Wait(receiver) => {
+            let budget =
+                Duration::from_secs(config.queue_timeout_seconds + config.op_timeout_seconds + 5);
+            let result = tokio::select! {
+                result = timeout(budget, wait_for_result(receiver)) => result?,
+                _ = stream.read_u8() => return Ok(()),
+            };
+            Response::Resolution(result)
+        }
+        ResolveAction::Owner {
+            lease_id,
+            result_rx,
+        } => {
+            let result = own_resolution(stream, cache, config, &key, lease_id, result_rx).await;
+            // Also runs after read/write errors and connection loss.
+            cache.cancel(&key, lease_id).await;
+            return result;
+        }
+    };
+    timeout(config.rpc_timeout(), write_message(stream, &response)).await??;
+    Ok(())
 }
+
+async fn own_resolution(
+    stream: &mut UnixStream,
+    cache: &Cache,
+    config: &Config,
+    key: &CacheKey,
+    lease_id: u64,
+    result_rx: watch::Receiver<Option<Resolution>>,
+) -> Result<()> {
+    let invalidation = wait_for_result(result_rx);
+    tokio::pin!(invalidation);
+    let permit = tokio::select! {
+        permit = timeout(Duration::from_secs(config.queue_timeout_seconds), cache.backend_slots.acquire()) => permit,
+        result = &mut invalidation => {
+            timeout(config.rpc_timeout(), write_message(stream, &Response::Resolution(result))).await??;
+            return Ok(());
+        }
+        _ = stream.read_u8() => return Ok(()),
+    };
+    let _permit = match permit {
+        Ok(permit) => permit.context("backend queue closed")?,
+        Err(_) => {
+            let result = Resolution::error(
+                FailureKind::QueueTimeout,
+                "cold-read queue timed out; retry after active authorization completes",
+            );
+            cache.complete(key, lease_id, result.clone()).await;
+            timeout(
+                config.rpc_timeout(),
+                write_message(stream, &Response::Resolution(result)),
+            )
+            .await??;
+            return Ok(());
+        }
+    };
+    // Invalidation may have won while the permit became available.
+    if let Some(result) = invalidation.as_mut().now_or_never() {
+        timeout(
+            config.rpc_timeout(),
+            write_message(stream, &Response::Resolution(result)),
+        )
+        .await??;
+        return Ok(());
+    }
+    timeout(
+        config.rpc_timeout(),
+        write_message(stream, &Response::ResolveRequired { lease_id }),
+    )
+    .await??;
+    cache.backend_started().await;
+    let completion = tokio::select! {
+        completion = timeout(Duration::from_secs(config.op_timeout_seconds + 5), read_message::<_, Request>(stream)) => completion,
+        result = &mut invalidation => {
+            timeout(config.rpc_timeout(), write_message(stream, &Response::Resolution(result))).await??;
+            return Ok(());
+        }
+    };
+    let resolution = match completion {
+        Ok(Ok(Request::Complete {
+            lease_id: completed,
+            resolution,
+        })) if completed == lease_id => resolution,
+        Ok(Ok(_)) => bail!("invalid resolution completion"),
+        Ok(Err(error)) => return Err(error.into()),
+        Err(_) => Resolution::error(
+            FailureKind::Timeout,
+            "resolution owner exceeded its deadline",
+        ),
+    };
+    let accepted = cache.complete(key, lease_id, resolution).await;
+    let response = if accepted {
+        Response::ResolutionCompleted
+    } else {
+        Response::ProtocolError {
+            message: "resolution was invalidated".into(),
+        }
+    };
+    timeout(config.rpc_timeout(), write_message(stream, &response)).await??;
+    Ok(())
+}
+
+use futures::FutureExt;

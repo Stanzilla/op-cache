@@ -1,88 +1,150 @@
-use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+use tokio::net::UnixStream;
+use tokio::time::{sleep, timeout, Instant};
 
-use crate::config::Config;
-use crate::daemon;
-use crate::error::Error;
+use crate::{
+    config::Config,
+    error::Error,
+    protocol::{self, read_message, write_message, Request, Response},
+    runtime::{prepare_directory, FileLock},
+};
 
-const SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-/// Spawn the daemon if not already running
-pub fn ensure_daemon_running(config: &Config) -> Result<(), Error> {
-    if daemon::is_running(config) {
-        return Ok(());
-    }
-
-    let _spawn_lock = SpawnLock::acquire(config)?;
-    if daemon::is_running(config) {
-        return Ok(());
-    }
-
-    spawn_daemon()?;
-    wait_for_daemon(config)
-}
-
-struct SpawnLock(File);
-
-impl SpawnLock {
-    fn acquire(config: &Config) -> Result<Self, Error> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(config.spawn_lock_path())
-            .map_err(|e| Error::SpawnFailed(format!("failed to open daemon spawn lock: {}", e)))?;
-
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if result != 0 {
-            return Err(Error::SpawnFailed(format!(
-                "failed to lock daemon startup: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-
-        Ok(Self(file))
-    }
-}
-
-impl Drop for SpawnLock {
+// Keep the actual worker owned until its protocol handshake succeeds. Every
+// failure or cancellation kills and reaps it, including helper descendants.
+struct StartingWorker(Option<Child>);
+impl Drop for StartingWorker {
     fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        if let Some(child) = &mut self.0 {
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
 
-fn spawn_daemon() -> Result<(), Error> {
-    let exe_path = std::env::current_exe()
-        .map_err(|e| Error::SpawnFailed(format!("failed to get executable path: {}", e)))?;
-
-    // Spawn the daemon process - it will fork and daemonize itself
-    Command::new(exe_path)
-        .arg("daemon")
-        .spawn()
-        .map_err(|e| Error::SpawnFailed(format!("failed to spawn daemon: {}", e)))?;
-
-    Ok(())
+async fn ready(config: &Config) -> Result<u32, Error> {
+    timeout(config.rpc_timeout(), async {
+        let mut stream = UnixStream::connect(&config.socket_path).await?;
+        if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+            return Err(Error::Protocol("daemon is owned by another user".into()));
+        }
+        write_message(
+            &mut stream,
+            &Request::Hello {
+                protocol: protocol::VERSION,
+            },
+        )
+        .await?;
+        match read_message::<_, Response>(&mut stream).await? {
+            Response::Hello(info) if info.protocol == protocol::VERSION => Ok(info.pid),
+            _ => Err(Error::Protocol(
+                "incompatible daemon; an explicit restart is required".into(),
+            )),
+        }
+    })
+    .await
+    .map_err(|_| Error::RpcTimeout("startup handshake"))?
 }
 
-fn wait_for_daemon(config: &Config) -> Result<(), Error> {
-    let start = Instant::now();
-
-    while start.elapsed() < SPAWN_TIMEOUT {
-        if config.socket_path.exists()
-            && std::os::unix::net::UnixStream::connect(&config.socket_path).is_ok()
-        {
-            return Ok(());
+pub async fn ensure_daemon_running(config: &Config) -> Result<(), Error> {
+    prepare_directory(config).map_err(|error| Error::SpawnFailed(error.to_string()))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let lock_path = config.socket_path.with_extension("spawn.lock");
+    let _lock = loop {
+        match FileLock::try_acquire(&lock_path) {
+            Ok(Some(lock)) => break lock,
+            Ok(None) if Instant::now() < deadline => sleep(Duration::from_millis(25)).await,
+            Ok(None) => return Err(Error::DaemonStartTimeout),
+            Err(error) => return Err(Error::SpawnFailed(error.to_string())),
         }
-        std::thread::sleep(POLL_INTERVAL);
+    };
+    match ready(config).await {
+        Ok(_) => return Ok(()),
+        Err(Error::ConnectionFailed(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) => {}
+        Err(error) => return Err(error),
     }
-
-    Err(Error::DaemonStartTimeout)
+    let exe = std::env::current_exe().map_err(|error| Error::SpawnFailed(error.to_string()))?;
+    let mut command = Command::new(exe);
+    command
+        .arg("daemon-worker")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Only the worker leaves the terminal session. The client still runs op in
+    // the original desktop context, and credentials never enter the worker env.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.env_clear();
+    for name in ["HOME", "XDG_CONFIG_HOME"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    if std::env::var_os("OP_CACHE_CONFIG").is_some() {
+        command.env(
+            "OP_CACHE_CONFIG",
+            Config::config_path().map_err(|e| Error::SpawnFailed(e.to_string()))?,
+        );
+    }
+    let mut worker = StartingWorker(Some(
+        command
+            .spawn()
+            .map_err(|error| Error::SpawnFailed(error.to_string()))?,
+    ));
+    let pid = worker.0.as_ref().unwrap().id();
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|error| Error::SpawnFailed(error.to_string()))?;
+    let readiness = async {
+        while Instant::now() < deadline {
+            if worker
+                .0
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .map_err(|e| Error::SpawnFailed(e.to_string()))?
+                .is_some_and(|status| !status.success())
+            {
+                return Err(Error::SpawnFailed(
+                    "daemon launcher exited before readiness; check its runtime directory and log"
+                        .into(),
+                ));
+            }
+            if timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                ready(config),
+            )
+            .await
+            .is_ok_and(|result| {
+                result
+                    .is_ok_and(|ready_pid| unsafe { libc::getpgid(ready_pid as i32) } == pid as i32)
+            }) {
+                // The launcher exits immediately after fork. Reap it before the
+                // caller can exec a long-lived command. The daemon is OS-reparented.
+                let _ = worker.0.as_mut().unwrap().wait();
+                worker.0.take();
+                return Ok(());
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        Err(Error::DaemonStartTimeout)
+    };
+    tokio::select! {
+        result = readiness => result,
+        _ = tokio::signal::ctrl_c() => Err(Error::SpawnFailed("startup interrupted; worker group terminated".into())),
+        _ = terminate.recv() => Err(Error::SpawnFailed("startup terminated; worker group terminated".into())),
+    }
 }

@@ -1,69 +1,7 @@
+mod common;
+use common::{start_daemon, wait_for_socket, write_executable, TestDir};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
-
-static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
-
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new() -> Self {
-        let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("op-cache-test-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Daemon(Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn write_executable(path: &Path, contents: &str) {
-    fs::write(path, contents).unwrap();
-    let mut permissions = fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o700);
-    fs::set_permissions(path, permissions).unwrap();
-}
-
-fn wait_for_socket(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if UnixStream::connect(path).is_ok() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    panic!("daemon did not listen on {}", path.display());
-}
-
-fn start_daemon(config_path: &Path, context: &str) -> Daemon {
-    let daemon = Command::new(env!("CARGO_BIN_EXE_op-cache"))
-        .arg("daemon-foreground")
-        .env("OP_CACHE_CONFIG", config_path)
-        .env("OP_CACHE_TEST_CONTEXT", context)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    Daemon(daemon)
-}
+use std::process::{Command, Stdio};
 
 #[test]
 fn op_read_uses_the_calling_clients_desktop_context() {
@@ -201,7 +139,7 @@ fn concurrent_failures_share_one_client_side_op_result() {
     for client in clients {
         let output = client.wait_with_output().unwrap();
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("desktop unavailable"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("backend output withheld"));
     }
 
     let invocations = fs::read_to_string(counter_path).unwrap();
@@ -252,4 +190,17 @@ fn second_daemon_cannot_replace_an_active_socket() {
         String::from_utf8_lossy(&read.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&read.stdout), "ok");
+    let status = Command::new(env!("CARGO_BIN_EXE_op-cache"))
+        .arg("status")
+        .env("OP_CACHE_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("daemon running"));
+    let stop = Command::new(env!("CARGO_BIN_EXE_op-cache"))
+        .arg("stop")
+        .env("OP_CACHE_CONFIG", &config_path)
+        .output()
+        .unwrap();
+    assert!(stop.status.success());
+    assert!(!socket_path.exists());
 }

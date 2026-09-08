@@ -1,137 +1,134 @@
 # op-cache
 
-A fast caching proxy for 1Password CLI `op read` commands.
+Cache 1Password CLI secret reads in a local, per-user daemon. Cache misses run
+`op read` in the requesting client's desktop session. Cache hits do not call
+1Password.
 
-## Why?
+## Install
 
-`op read` is slow (~200-500ms) because it needs to communicate with the 1Password desktop app. If you're reading the same secret multiple times (e.g., in scripts), this adds up.
-
-`op-cache` maintains a local daemon that caches secrets in memory, reducing repeated reads to ~1-2ms.
-
-## Installation
-
-```bash
-cargo install --path .
+```sh
+cargo install --path . --locked
 ```
 
-Or build manually:
+Version 0.3 uses protocol 2 and a private runtime directory. Before replacing an
+older binary, stop its daemon with that binary. Do not infer daemon health from
+its PID file. Version 0.3 `status` checks the socket and protocol. An incompatible
+live endpoint requires an explicit restart and is never silently replaced.
 
-```bash
-cargo build --release
-# Binary at target/release/op-cache
+For the local setup with `~/.local/bin` ahead of Cargo on PATH, use
+`scripts/install-local.sh` for future updates. It builds first, stops the current
+cache, saves the previous binary, installs atomically, and points the Cargo path
+to the same binary. This keeps installed copies aligned. It refuses automatic
+migration from the older 0.1/0.2 daemon.
+
+## Use
+
+Inject only the references a command needs:
+
+```sh
+op-cache run --account my.1password.com \
+  --secret API_TOKEN=op://VAULT/ITEM/FIELD -- ./my-command
 ```
 
-## Usage
+Repeat `--secret` for multiple variables. Duplicate references resolve once and
+reads stop at the first failure. The child starts only after every selected
+reference resolves. Arguments and unrelated environment values retain their
+original bytes. Secret fields must be UTF-8 and cannot contain NUL when injected
+into environment variables. Leading and trailing whitespace are preserved.
 
-```bash
-# Read a secret (auto-starts daemon if needed)
-op-cache read op://vault/item/field
+Without `--secret`, `run` supports existing environments containing `op://`
+values. Explicit selection avoids resolving unrelated references. `run` replaces
+itself with the child and preserves the child's exit status. It does not mask
+child output: do not use `env`, `printenv`, or token-printing commands to test it.
 
-# Check daemon status
-op-cache status
-
-# View cache statistics
-op-cache stats
-
-# Clear the cache
-op-cache clear
-
-# Stop the daemon
-op-cache stop
+```sh
+op-cache doctor --json   # configuration, versions, health, and PID consistency
+op-cache status         # checks the actual daemon connection
+op-cache stats --json    # hits, misses, backend calls, failures, and other counters
+op-cache refresh op://VAULT/ITEM/FIELD --account my.1password.com
+op-cache clear          # invalidate all cached values and pending reads
+op-cache stop           # stop the daemon through its socket
 ```
 
-### Running Commands with Secrets
-
-`op-cache run` scans your environment for variables with `op://` values, resolves them all concurrently through the cache, then replaces the current process with your command (via `exec`). If any resolution fails, the command is aborted.
-
-```bash
-# Run a command with secrets in env vars
-export DATABASE_URL="op://Private/DB/url"
-export API_KEY="op://Private/API/token"
-op-cache run -- ./my-app
-
-# Works with any command
-op-cache run -- env | grep SECRET
-op-cache run -- docker compose up
-```
-
-### Example
-
-```bash
-$ op-cache read op://Private/API/token
-sk-abc123...
-
-$ op-cache stats
-Cache Statistics:
-  Entries: 1
-  Hits:    0
-  Misses:  1
-  Hit Rate: 0.0%
-
-$ op-cache read op://Private/API/token  # Cache hit - fast!
-sk-abc123...
-
-$ op-cache stats
-Cache Statistics:
-  Entries: 1
-  Hits:    1
-  Misses:  1
-  Hit Rate: 50.0%
-```
-
-## How It Works
-
-```
-┌─────────────┐                      ┌─────────────┐
-│  op-cache   │◄── Unix Socket ────►│   Daemon    │
-│  (client)   │   /tmp/op-cache.sock │  (cache)    │
-└──────┬──────┘                      └─────────────┘
-       │
-       │ cache miss
-       ▼
-┌─────────────┐
-│   op read   │
-└─────────────┘
-```
-
-1. Client asks the daemon to resolve the secret
-2. On cache hit: return immediately (~1-2ms)
-3. On cache miss: one client runs `op read`; concurrent callers wait for that result
-4. Daemon is auto-started on first use
-
-The client (not the daemon) executes `op read`. This ensures proper access to your desktop session and 1Password app integration.
+`doctor`, `status`, `stats`, `clear`, and `stop` never start a daemon or read a
+secret. `refresh` invalidates and reloads one authentication-scoped reference
+without printing its value. Use it once after token rotation or a stale-token
+failure. `read REFERENCE` prints the secret to stdout; capture that output only
+when the caller needs the value.
 
 ## Configuration
 
-Config file: `~/.config/op-cache/config.yaml`
+Default config paths:
 
-Set `OP_CACHE_CONFIG` to use a different config file.
+- macOS: `~/Library/Application Support/op-cache/config.yaml`
+- Linux: `~/.config/op-cache/config.yaml` (or the XDG config directory)
+
+`OP_CACHE_CONFIG` selects an explicit file. A missing explicit file, unknown key,
+or invalid value is an error. Missing default configuration uses these defaults:
 
 ```yaml
-socket_path: /tmp/op-cache.sock
-ttl_seconds: 86400      # Cache TTL (default: 24 hours)
-max_entries: 1000       # Max cached secrets
-op_path: op             # Path to op CLI
-op_timeout_seconds: 30  # Timeout for op commands
+# socket_path: /tmp/op-cache-<effective-uid>/cache.sock
+op_path: op
+op_timeout_seconds: 60
+rpc_timeout_seconds: 1
+queue_timeout_seconds: 120
+failure_retry_seconds: 3
+max_concurrent_reads: 1
+ttl_seconds: 86400
+max_entries: 1000
 ```
 
-All settings are optional - sensible defaults are used.
+The runtime directory must be owned by the current user with mode 0700. The
+socket, log, PID, and lock files use mode 0600. Use an absolute `op_path` to avoid
+PATH differences. Restart the daemon after changing its cache or timeout limits;
+`doctor` reports the running daemon's effective settings.
 
-## Performance
+## Reliability and authentication
 
-| Operation | Latency |
-|-----------|---------|
-| Cache hit | ~1-2ms |
-| Cache miss | ~200-500ms (op read time) |
-| Cold start | ~50ms (daemon spawn) |
+Concurrent reads of the same reference share one result. A global read limit
+(default one) prevents several different cold references from opening concurrent
+1Password requests. Backend failures have a short retry cooldown. Queue, RPC,
+startup, and backend waits are bounded. Timeout or cancellation terminates the
+backend process group and reaps the child. Clear and refresh invalidate pending
+leases, so an old read cannot refill an invalidated entry.
 
-## Security Notes
+Cache identity includes the reference, explicit account (or `OP_ACCOUNT`),
+backend/config paths, and a digest of relevant authentication environment.
+Implicit desktop account-selection metadata is also included. Mixed service
+account and Connect credentials, or account selection with either, are rejected.
+Prefer a stable account and reference across commands. OTP references using
+`?attribute=otp` are read each time and are not cached.
 
-- Secrets are cached in memory only (never written to disk)
-- Cache is per-user (Unix socket permissions)
-- TTL ensures secrets expire (default 24 hours)
-- `op-cache clear` immediately purges all cached secrets
-- Daemon stops cleanly on `op-cache stop` or system shutdown
+A cold read can still require normal 1Password authorization. An agent's command
+approval and filesystem/socket sandbox are separate controls. `op-cache` does
+not bypass them. Use a stable command form and narrow read-command rules where
+supported. Never blanket-allow `op-cache run`, since it can execute any child.
+
+## Data handling
+
+Values live in daemon memory; op-cache does not persist cache contents. This is
+not a guarantee against OS swap, crash dumps, same-user processes, or a child
+that prints or saves a value. Locking 1Password does not revoke values already
+cached here; clear or stop the cache when required. Memory is released normally,
+not securely zeroized. The default TTL is 24 hours, configurable above.
+
+Backend stderr is withheld and replaced with fixed error classifications. Logs
+and diagnostics contain lifecycle information and counters, not secret values.
+The socket uses ownership checks and a version handshake; runtime ownership is
+locked before socket or PID metadata is published.
+
+## Verify
+
+```sh
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo fmt --check
+uv run --no-project python analysis/probe_reliability.py target/debug/op-cache
+```
+
+The tests use isolated runtime directories and fake backends. They cover process
+cancellation, concurrency, authentication identity, invalidation, data fidelity,
+protocol deadlines, and safe startup. They do not read real credentials.
 
 ## License
 

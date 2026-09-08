@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0
+
+- Add explicit `run --secret NAME=REFERENCE`, targeted `refresh`, and safe `doctor` diagnostics.
+- Isolate cache entries by account, backend, config, and authentication context.
+- Serialize cold reads by default, coalesce concurrent reads, and share a short failure cooldown.
+- Bound startup, queue, backend, and protocol waits. Kill and reap backend process groups on cancellation.
+- Invalidate pending reads during clear and refresh so old results cannot refill the cache.
+- Preserve whitespace, arguments, and unrelated environment bytes. Reject unsupported binary secret fields.
+- Use a private per-user runtime directory, exclusive ownership, safe runtime files, and protocol 2 health checks.
+- Track the actual daemon worker through startup; require a completed handshake before releasing it.
+- Withhold raw backend error output and add operational counters.
+
+Upgrade: stop the old daemon with its matching binary before replacement. The
+socket default and wire protocol changed. Cached values are not migrated.
+
 ## 0.2.0
 
 ### Added

@@ -1,15 +1,20 @@
 use std::time::Duration;
-
 use tokio::net::UnixStream;
-use tokio::process::Command;
+use tokio::time::timeout;
 
-use crate::config::Config;
-use crate::error::Error;
-use crate::protocol::{read_message, write_message, CacheStats, Request, Resolution, Response};
-use crate::spawn::ensure_daemon_running;
+use crate::{
+    backend,
+    config::Config,
+    error::Error,
+    identity::Identity,
+    protocol::{
+        self, read_message, write_message, CacheKey, CacheStats, DaemonInfo, Request, Resolution,
+        Response,
+    },
+};
 
 pub struct Client {
-    config: Config,
+    pub config: Config,
 }
 
 impl Client {
@@ -17,184 +22,197 @@ impl Client {
         Self { config }
     }
 
-    async fn connect(&self) -> Result<UnixStream, Error> {
-        UnixStream::connect(&self.config.socket_path)
-            .await
-            .map_err(Error::ConnectionFailed)
-    }
-
-    async fn send_request(&self, request: Request) -> Result<Response, Error> {
-        let mut stream = self.connect().await?;
-        write_message(&mut stream, &request).await?;
-        let response: Response = read_message(&mut stream).await?;
-        Ok(response)
-    }
-
-    /// Resolve the effective account: explicit flag wins, then OP_ACCOUNT env var.
-    fn effective_account(explicit: Option<&str>) -> Option<String> {
-        if let Some(acct) = explicit {
-            return Some(acct.to_string());
+    pub async fn session(&self, start: bool) -> Result<(UnixStream, DaemonInfo), Error> {
+        if self
+            .config
+            .socket_path
+            .parent()
+            .is_some_and(|parent| parent.exists())
+        {
+            crate::runtime::validate_directory(&self.config)
+                .map_err(|error| Error::InvalidInput(error.to_string()))?;
         }
-        std::env::var("OP_ACCOUNT").ok().filter(|v| !v.is_empty())
-    }
-
-    /// Read a secret. The daemon serves cached values and single-flights
-    /// concurrent misses for the same key into one `op read` invocation.
-    pub async fn read(&self, reference: &str, account: Option<&str>) -> Result<String, Error> {
-        if !reference.starts_with("op://") {
-            return Err(Error::InvalidReference(format!(
-                "reference must start with 'op://': {}",
-                reference
-            )));
-        }
-
-        ensure_daemon_running(&self.config)?;
-
-        let account = Self::effective_account(account);
-        let response = self
-            .send_request(Request::Resolve {
-                reference: reference.to_string(),
-                account: account.clone(),
-            })
-            .await?;
-
-        match response {
-            Response::Resolved { value } => Ok(value),
-            Response::ResolveRequired { lease_id } => {
-                self.resolve_and_complete(reference, account, lease_id)
-                    .await
-            }
-            Response::ResolveError { message } => Err(Error::OpFailed(message)),
-            Response::ProtocolError { message } => Err(Error::Protocol(message)),
-            _ => Err(Error::Protocol("unexpected response".to_string())),
-        }
-    }
-
-    async fn resolve_and_complete(
-        &self,
-        reference: &str,
-        account: Option<String>,
-        lease_id: u64,
-    ) -> Result<String, Error> {
-        let resolution = match self.execute_op_read(reference, account.as_deref()).await {
-            Ok(value) => Resolution::Success { value },
-            Err(message) => Resolution::Error { message },
-        };
-
-        let response = self
-            .send_request(Request::CompleteResolution {
-                reference: reference.to_string(),
-                account,
-                lease_id,
-                resolution: resolution.clone(),
-            })
-            .await?;
-
-        match response {
-            Response::ResolutionCompleted => match resolution {
-                Resolution::Success { value } => Ok(value),
-                Resolution::Error { message } => Err(Error::OpFailed(message)),
-            },
-            Response::ProtocolError { message } => Err(Error::Protocol(message)),
-            _ => Err(Error::Protocol("unexpected response".to_string())),
-        }
-    }
-
-    async fn execute_op_read(
-        &self,
-        reference: &str,
-        account: Option<&str>,
-    ) -> Result<String, String> {
-        let timeout = Duration::from_secs(self.config.op_timeout_seconds);
-        let mut cmd = Command::new(&self.config.op_path);
-        cmd.arg("read").arg(reference);
-        if let Some(acct) = account {
-            cmd.arg("--account").arg(acct);
-        }
-
-        let output = tokio::time::timeout(timeout, cmd.output())
-            .await
-            .map_err(|_| {
-                format!(
-                    "op read timed out after {}s for {}",
-                    self.config.op_timeout_seconds, reference
+        let connection = timeout(
+            self.config.rpc_timeout(),
+            UnixStream::connect(&self.config.socket_path),
+        )
+        .await
+        .map_err(|_| Error::RpcTimeout("connect"))?;
+        let mut stream = match connection {
+            Ok(stream) => stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                if !start {
+                    return Err(Error::NotRunning);
+                }
+                crate::spawn::ensure_daemon_running(&self.config).await?;
+                timeout(
+                    self.config.rpc_timeout(),
+                    UnixStream::connect(&self.config.socket_path),
                 )
-            })?
-            .map_err(|e| format!("failed to execute op: {}", e))?;
-
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout)
-                .trim_end()
-                .to_string())
-        } else {
-            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+                .await
+                .map_err(|_| Error::RpcTimeout("connect"))??
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+            return Err(Error::Protocol("daemon is owned by another user".into()));
+        }
+        let exchange = async {
+            write_message(
+                &mut stream,
+                &Request::Hello {
+                    protocol: protocol::VERSION,
+                },
+            )
+            .await?;
+            read_message::<_, Response>(&mut stream).await
+        };
+        let hello = timeout(self.config.rpc_timeout(), exchange).await
+            .map_err(|_| Error::RpcTimeout("handshake"))?
+            .map_err(|_| Error::Protocol("endpoint did not complete the handshake; stop an older daemon with its matching binary before upgrading".into()))?;
+        match hello {
+            Response::Hello(info) if info.protocol == protocol::VERSION => Ok((stream, info)),
+            Response::ProtocolError { message } => Err(Error::Protocol(message)),
+            _ => Err(Error::Protocol(
+                "incompatible daemon; an explicit restart is required".into(),
+            )),
         }
     }
 
-    /// Get cache statistics
+    pub async fn health(&self) -> Result<DaemonInfo, Error> {
+        self.session(false).await.map(|(_, info)| info)
+    }
+
+    async fn control(&self, request: Request) -> Result<Response, Error> {
+        let (mut stream, _) = self.session(false).await?;
+        timeout(self.config.rpc_timeout(), async {
+            write_message(&mut stream, &request).await?;
+            read_message(&mut stream).await
+        })
+        .await
+        .map_err(|_| Error::RpcTimeout("request"))?
+        .map_err(Error::from)
+    }
+
+    pub async fn read(&self, reference: &str, account: Option<&str>) -> Result<String, Error> {
+        let identity = Identity::current(&self.config, account)
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
+        let key = identity
+            .key(reference)
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
+        self.resolve(key, &identity).await
+    }
+
+    async fn resolve(&self, key: CacheKey, identity: &Identity) -> Result<String, Error> {
+        let (mut stream, info) = self.session(true).await?;
+        timeout(
+            self.config.rpc_timeout(),
+            write_message(&mut stream, &Request::Resolve { key: key.clone() }),
+        )
+        .await
+        .map_err(|_| Error::RpcTimeout("write"))??;
+        let deadline = Duration::from_secs(
+            info.queue_timeout_seconds
+                + info.op_timeout_seconds
+                + 5
+                + self.config.rpc_timeout_seconds,
+        );
+        let response: Response = timeout(deadline, read_message(&mut stream))
+            .await
+            .map_err(|_| Error::RpcTimeout("resolution"))??;
+        match response {
+            Response::Resolution(result) => value(result),
+            Response::ResolveRequired { lease_id } => {
+                let resolution = backend::read(
+                    identity,
+                    &key.reference,
+                    info.op_timeout_seconds,
+                    &mut stream,
+                )
+                .await;
+                let completion = timeout(self.config.rpc_timeout(), async {
+                    write_message(
+                        &mut stream,
+                        &Request::Complete {
+                            lease_id,
+                            resolution: resolution.clone(),
+                        },
+                    )
+                    .await?;
+                    read_message::<_, Response>(&mut stream).await
+                })
+                .await;
+                // Keep the actionable backend error even if cancellation also closed the socket.
+                if matches!(resolution, Resolution::Error { .. }) {
+                    return value(resolution);
+                }
+                match completion.map_err(|_| Error::RpcTimeout("completion"))?? {
+                    Response::ResolutionCompleted => value(resolution),
+                    Response::ProtocolError { message } => Err(Error::Protocol(message)),
+                    Response::Resolution(result) => value(result),
+                    _ => Err(Error::Protocol("unexpected completion response".into())),
+                }
+            }
+            Response::ProtocolError { message } => Err(Error::Protocol(message)),
+            _ => Err(Error::Protocol("unexpected response".into())),
+        }
+    }
+
+    pub async fn refresh(&self, reference: &str, account: Option<&str>) -> Result<(), Error> {
+        let identity = Identity::current(&self.config, account)
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
+        let key = identity
+            .key(reference)
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
+        match self.control(Request::Invalidate { key: key.clone() }).await {
+            Ok(Response::CacheCleared) | Err(Error::NotRunning) => {}
+            Ok(_) => return Err(Error::Protocol("unexpected invalidation response".into())),
+            Err(error) => return Err(error),
+        }
+        self.resolve(key, &identity).await.map(|_| ())
+    }
+
     pub async fn stats(&self) -> Result<CacheStats, Error> {
-        ensure_daemon_running(&self.config)?;
-
-        let response = self.send_request(Request::GetStats).await?;
-        match response {
+        match self.control(Request::GetStats).await? {
             Response::Stats(stats) => Ok(stats),
-            _ => Err(Error::Protocol("unexpected response".to_string())),
+            _ => Err(Error::Protocol("unexpected stats response".into())),
         }
     }
 
-    /// Clear the cache
     pub async fn clear(&self) -> Result<(), Error> {
-        ensure_daemon_running(&self.config)?;
-
-        let response = self.send_request(Request::ClearCache).await?;
-        match response {
-            Response::CacheCleared => Ok(()),
-            _ => Err(Error::Protocol("unexpected response".to_string())),
+        match self.control(Request::ClearCache).await {
+            Ok(Response::CacheCleared) | Err(Error::NotRunning) => Ok(()),
+            Ok(_) => Err(Error::Protocol("unexpected clear response".into())),
+            Err(error) => Err(error),
         }
     }
 
-    /// Stop the daemon
     pub async fn stop(&self) -> Result<(), Error> {
-        let response = self.send_request(Request::Shutdown).await?;
-        match response {
-            Response::ShuttingDown => Ok(()),
-            _ => Err(Error::Protocol("unexpected response".to_string())),
+        match self.control(Request::Shutdown).await {
+            Err(Error::NotRunning) => return Ok(()),
+            Ok(Response::ShuttingDown) => {}
+            Ok(_) => return Err(Error::Protocol("unexpected stop response".into())),
+            Err(error) => return Err(error),
         }
+        let deadline = tokio::time::Instant::now() + self.config.rpc_timeout();
+        while tokio::time::Instant::now() < deadline {
+            if !self.config.socket_path.exists() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Err(Error::RpcTimeout("shutdown"))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn effective_account_explicit_wins() {
-        std::env::set_var("OP_ACCOUNT", "env.1password.com");
-        let result = Client::effective_account(Some("explicit.1password.com"));
-        std::env::remove_var("OP_ACCOUNT");
-        assert_eq!(result.as_deref(), Some("explicit.1password.com"));
-    }
-
-    #[test]
-    fn effective_account_falls_back_to_env() {
-        std::env::set_var("OP_ACCOUNT", "env.1password.com");
-        let result = Client::effective_account(None);
-        std::env::remove_var("OP_ACCOUNT");
-        assert_eq!(result.as_deref(), Some("env.1password.com"));
-    }
-
-    #[test]
-    fn effective_account_none_when_unset() {
-        std::env::remove_var("OP_ACCOUNT");
-        let result = Client::effective_account(None);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn effective_account_ignores_empty_env() {
-        std::env::set_var("OP_ACCOUNT", "");
-        let result = Client::effective_account(None);
-        std::env::remove_var("OP_ACCOUNT");
-        assert_eq!(result, None);
+fn value(resolution: Resolution) -> Result<String, Error> {
+    match resolution {
+        Resolution::Success { value } => Ok(value),
+        Resolution::Error { message, .. } => Err(Error::OpFailed(message)),
     }
 }
